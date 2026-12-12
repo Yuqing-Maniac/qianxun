@@ -20,6 +20,8 @@ jobs:
         with:
           ref: ${{ matrix.revision == 'baseline' && github.event.pull_request.base.sha || github.sha }}
       - name: 检查 workflow（artifact 保留期、Release 资产名）
+        # baseline 检出的是 PR 基线提交，里面还没有检查脚本，只检查 current。
+        if: matrix.revision == 'current'
         run: python3 tools/ci/check_workflows.py
       - uses: actions/setup-python@v5
         with:
