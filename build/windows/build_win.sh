@@ -21,7 +21,9 @@ python3 $ROOT/build/portable_layout.py exe $OBJ/QianXun.exe
 # stage: QianXun.exe beside the QianXun folder
 S=$D/stage-win/QianXun; rm -rf $D/stage-win; mkdir -p $S/app
 cp $OBJ/QianXun.exe $S/; cp $OBJ/QianXun.exe $D/stage-win/QianXun.exe
-cp $APP $S/app/qianxun.py; cp -a $RT $S/runtime
+cp "$APP" "$S/app/qianxun.py"
+cp "$ROOT"/assets/icons/qianxun-*.png "$S/app/"
+cp -a "$RT" "$S/runtime"
 python3 - "$W" "$S" <<'PY'
 import sys, os
 w, s = sys.argv[1:]

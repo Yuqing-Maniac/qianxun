@@ -889,7 +889,7 @@ bool Engine::check_drives() {
 void Engine::retry_watches() {
     double now = now_sec();
     std::vector<uint32_t> todo;
-    for (uint32_t d : idx_.root_dirs()) {
+    for (uint32_t d : cached_roots()) {
         if (watched_.count(d)) continue;
         auto h = hold_.find(to_lower(idx_.dirs[d].path));
         if (h != hold_.end() && h->second > now) continue;
@@ -903,10 +903,20 @@ void Engine::retry_watches() {
 }
 
 // ---------------------------------------------------------------- misc
+// Only the engine thread updates the directory summary. File-only changes leave it valid.
+std::vector<uint32_t> Engine::cached_roots() {
+    const auto version = idx_.dirs_version.load();
+    if (summary_version_ != version) {
+        root_ids_ = idx_.root_dirs();
+        live_dirs_ = idx_.live_dirs();
+        summary_version_ = version;
+    }
+    return root_ids_;
+}
+
 void Engine::set_ready() {
-    size_t nd = 0;
-    for (auto& d : idx_.dirs) if (!d.dead) nd++;
-    auto roots = idx_.root_dirs();
+    auto roots = cached_roots();
+    const size_t nd = live_dirs_;
     size_t w = 0;
     if (!watched_.empty()) {
         bool all = true;
@@ -1065,7 +1075,7 @@ void Engine::loop() {
         if (now - last_poll >= POLL) {
             last_poll = now;
             bool partial = false;
-            for (uint32_t r : idx_.root_dirs()) if (!watched_.count(r)) partial = true;
+            for (uint32_t r : cached_roots()) if (!watched_.count(r)) partial = true;
             if (partial) { excluded_ = compute_excludes(); catch_up(true); set_ready(); }
         }
         if (now - last_sweep >= SWEEP && sweep_scope_ < 0) { last_sweep = now; start_sweep(1); }

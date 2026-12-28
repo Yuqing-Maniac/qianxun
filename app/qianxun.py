@@ -37,7 +37,7 @@ from itertools import islice
 
 APP_NAME = '千寻'
 APP_ID = 'qianxun'
-VERSION = '1.2.5'
+VERSION = '1.2.6'
 
 # 平台：同一份源码同时支持 Linux（银河麒麟等）与 Windows 10/11
 IS_WIN = os.name == 'nt'
@@ -591,7 +591,7 @@ class Index(object):
                 items.append((e.name, isd))
         return mt, items, info
 
-    def scan_tree(self, start_dirs, excluded, abort=None, progress=None):
+    def scan_tree(self, start_dirs, excluded, abort=None, progress=None, before_list=None):
         """广度优先扫描，返回新建的 dir id 列表。"""
         q = deque(start_dirs)
         new_dirs = []
@@ -609,6 +609,9 @@ class Index(object):
                 if progress is not None and count % 500 == 0:
                     progress()
                 continue
+            # A new subtree can change between enumeration and watch registration.
+            if before_list is not None:
+                before_list(did)
             try:
                 mt, items = self._list_dir(path)
             except OSError:
@@ -675,7 +678,7 @@ class Index(object):
             self.struct_version += 1
         return removed
 
-    def refresh_dir(self, did, excluded, force=()):
+    def refresh_dir(self, did, excluded, force=(), before_list=None):
         """重新列一个目录，与索引比对增删；返回 (新增目录, 删除目录)。
         force：须整体重建的子项名（被移入/移出或换了挂载的目录，同名不代表内容相同）。"""
         self.ensure_children()
@@ -732,7 +735,7 @@ class Index(object):
             self.dir_mtime[did] = mt
             self.version += 1
         if added:
-            added += self.scan_tree(added, excluded)
+            added += self.scan_tree(added, excluded, before_list=before_list)
         return added, removed
 
     def _refresh_stats(self, did, path, items, info, cur, excluded, added):
@@ -1164,10 +1167,11 @@ class Engine(threading.Thread):
         self.status['limit'] = lim
         return max(0, lim - 4096) if lim > 16384 else int(lim * 0.6)
 
-    def _watch(self, dids):
+    def _watch(self, dids, budget=None):
         if self.ino is None or self.watch_full:
             return
-        budget = self._budget()
+        if budget is None:
+            budget = self._budget()
         idx = self.index
         for d in dids:
             if len(self.dir_wd) >= budget:
@@ -1201,10 +1205,19 @@ class Engine(threading.Thread):
         self.status['watched'] = len(self.dir_wd)
 
     def _refresh(self, did):
-        added, removed = self.index.refresh_dir(did, self.excluded, self.moved.pop(did, ()))
+        budget = None
+
+        def watch_before_list(child):
+            nonlocal budget
+            if budget is None:
+                budget = self._budget()
+            self._watch((child,), budget)
+
+        callback = watch_before_list if not self.index.win_stats and self.ino is not None else None
+        added, removed = self.index.refresh_dir(did, self.excluded, self.moved.pop(did, ()), callback)
         if removed:
             self._unwatch(removed)
-        if added:
+        if added and callback is None:
             self._watch(added)
 
     def _catch_up(self, only_unwatched):
@@ -1343,7 +1356,10 @@ class Engine(threading.Thread):
         idx.ensure_lnames()
         n = len(idx.names)
         ln, kind = idx.lnames, idx.kind
-        live = array('I', (i for i in range(n) if kind[i] != KIND_DEAD))
+        previous = idx.name_order
+        # Existing live names are immutable. Only appended names need sorting.
+        start = previous[1] if previous else 0
+        live = array('I', (i for i in range(start, n) if kind[i] != KIND_DEAD))
         key = ln.__getitem__
         chunks = []
         CH = 40000
@@ -1351,10 +1367,31 @@ class Engine(threading.Thread):
             c = sorted(live[s:s + CH], key=key)
             chunks.append(array('I', c))
             time.sleep(0)
-        if len(chunks) > 1:
+        if previous:
+            retained = previous[0]
+            if len(retained) + len(live) != idx.live:
+                retained = array('I', (i for i in retained if kind[i] != KIND_DEAD))
+            chunks.insert(0, retained)
+        if previous and 0 < len(live) <= 128:
+            # Copy contiguous runs in C for sparse updates. Equal names retain insertion order.
+            order = array('I')
+            pos = 0
+            for item in chunks[1]:
+                lo, hi = pos, len(retained)
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if ln[retained[mid]] <= ln[item]:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                order.extend(retained[pos:lo])
+                order.append(item)
+                pos = lo
+            order.extend(retained[pos:])
+        elif len(chunks) > 1:
             order = array('I', heapq.merge(*chunks, key=key))
         else:
-            order = chunks[0] if chunks else []
+            order = chunks[0] if chunks else array('I')
         idx.name_order = (order, n)
         self.order_version = idx.struct_version
 
@@ -2376,15 +2413,16 @@ class Searcher(object):
                 res = self._filter(alts[0], res)
             else:
                 base = res
-                hit = set()
+                hit = bytearray(len(idx.kind))
                 for a in alts:
-                    hit.update(self._filter(a, base))
+                    for i in self._filter(a, base):
+                        hit[i] = 1
                 if base is None:
                     base = self._all()
                 if neg:
-                    res = [i for i in base if i not in hit]
+                    res = [i for i in base if not hit[i]]
                 else:
-                    res = [i for i in base if i in hit]
+                    res = [i for i in base if hit[i]]
             if not res:
                 res = []
                 break
@@ -2392,7 +2430,8 @@ class Searcher(object):
             res = self._all()
         elif res is cand:
             res = list(res)
-        self.prev = (q.text, opts, idx.version, extra_key, array('I', res))
+        self.prev = ((q.text, opts, idx.version, extra_key, array('I', res))
+                     if q.is_plain() else None)
         return res
 
     def _all(self):
@@ -2467,6 +2506,15 @@ class Searcher(object):
                 if cand is None:
                     return [i for i, n in enumerate(names) if t in n]
                 return [i for i in cand if t in names[i]]
+            if k == 'wild' and p.text == '*':
+                return self._all() if cand is None else list(cand)
+            if k == 'wild' and p.text.count('*') == 1 and not any(c in p.text for c in '?['):
+                prefix, suffix = p.text.split('*')
+                source = enumerate(names) if cand is None else ((i, names[i]) for i in cand)
+                if not prefix:
+                    return [i for i, n in source if n and n.endswith(suffix)]
+                if not suffix:
+                    return [i for i, n in source if n and n.startswith(prefix)]
             m = p.rx.match if k == 'wild' else p.rx.search
             if k == 'regex' and p.text:
                 # 全字匹配：先用子串快速预筛，再跑正则（百万条目从 ~400 ms 降到几十 ms）
@@ -2576,9 +2624,31 @@ class SearchTask(threading.Thread):
             with self.index.lock:
                 idx = self.index
                 self.searcher.case = self.query.case
-                rows = self.searcher.run(self.query, self.extra)
-                rows, unsorted = sort_search_results(idx, self.searcher, rows, self.col, self.desc)
-                self.result = (array('I', rows), idx.version, idx.struct_version, idx.gen,
+                # Published name orders are immutable. Share a complete order with the view.
+                order = idx.name_order
+                empty = self.col == 0 and not self.query.groups and not self.query.error
+                if (empty and order is not None and order[1] == len(idx.names)
+                        and len(order[0]) == idx.live):
+                    self.searcher.prev = None
+                    rows = order[0]
+                    if self.desc:
+                        rows = rows[::-1]
+                    unsorted = False
+                elif empty and order is None and idx.live > 400000:
+                    self.searcher.prev = None
+                    if idx.live == len(idx.kind):
+                        rows = array('I', range(idx.live))
+                    else:
+                        rows = array('I', (i for i, k in enumerate(idx.kind) if k != KIND_DEAD))
+                    if self.desc:
+                        rows.reverse()
+                    unsorted = True
+                else:
+                    rows = self.searcher.run(self.query, self.extra)
+                    rows, unsorted = sort_search_results(idx, self.searcher, rows, self.col, self.desc)
+                if not isinstance(rows, array):
+                    rows = array('I', rows)
+                self.result = (rows, idx.version, idx.struct_version, idx.gen,
                                unsorted, (time.monotonic() - started) * 1000)
         except Exception:
             self.error = traceback.format_exc()
@@ -3500,6 +3570,12 @@ if HAVE_QT:
 
     def make_app_icon():
         icon = QIcon()
+        for size in (16, 24, 32, 48, 64, 128, 256):
+            path = os.path.join(os.path.dirname(__file__), 'qianxun-%d.png' % size)
+            if os.path.isfile(path):
+                icon.addFile(path)
+        if not icon.isNull():
+            return icon
         for s in (16, 24, 32, 48, 64, 128, 256):
             pm = QPixmap(s, s)
             pm.fill(Qt.transparent)
@@ -3623,7 +3699,7 @@ if HAVE_QT:
 
         def set_rows(self, rows, gen=None):
             self.beginResetModel()
-            self.rows = array('I', rows)
+            self.rows = rows if isinstance(rows, array) else array('I', rows)
             self.loaded_rows = min(len(self.rows), self.PAGE_SIZE)
             self.gen = self.index_.gen if gen is None else gen
             self.fresh = {}
@@ -4146,9 +4222,8 @@ if HAVE_QT:
             self._act(m, '选项…', self.open_options, 'Ctrl+P')
             self._act(m, '立即刷新索引', lambda: self.engine.post('refresh_all'), 'F5')
             self._act(m, '重建索引', self.rebuild)
-            if IS_WIN:
-                self._act(m, '创建桌面快捷方式', self.make_desktop_shortcut)
-            else:
+            self._act(m, '修复桌面快捷方式', self.make_desktop_shortcut)
+            if not IS_WIN:
                 self._act(m, '提升实时监控上限（需管理员密码）…', self.raise_limit)
             m.addSeparator()
             self._act(m, '打开日志目录', lambda: open_path(CACHE_DIR))
@@ -4382,6 +4457,8 @@ if HAVE_QT:
                 # 索引整体被替换（重建/加载），旧结果行已作废，立即重搜
                 if not self.timer.isActive():
                     self.do_search(keep_view=False)
+            elif self.rows_unsorted and idx.name_order is not None and not self.timer.isActive():
+                self.do_search(keep_view=True)
             elif idx.version != self.last_version and idx.struct_version == self.last_struct \
                     and not self.stat_query:
                 # 只有大小/时间变化（如日志文件不断追加）：结果集合与顺序不变，重绘即可，不必反复重搜
@@ -4660,21 +4737,17 @@ if HAVE_QT:
                 self.engine.post('rebuild', dict(self.cfg))
 
         def make_desktop_shortcut(self):
-            target, _cmd = launcher_command()
-            if not os.environ.get('QIANXUN_LAUNCHER'):
-                target = os.path.abspath(__file__)   # 直接用 Python 运行时：指向脚本本身
-            QStandardPaths = _QtCore.QStandardPaths
-            desk = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
-            lnk = os.path.join(desk, '%s.lnk' % APP_NAME)
             try:
-                if os.path.exists(lnk):
-                    os.remove(lnk)
-            except OSError:
-                pass
-            if _QtCore.QFile.link(target, lnk):
-                self.statusBar().showMessage('已在桌面创建快捷方式：%s' % lnk, 5000)
-            else:
-                QMessageBox.warning(self, APP_NAME, '创建快捷方式失败：%s' % lnk)
+                if IS_WIN:
+                    launcher = win_taskbar_identity()[3]
+                    if not launcher:
+                        raise OSError('请从千寻完整包的 QianXun.exe 启动。')
+                    subprocess.run([launcher[:-2], '--repair-shortcuts'], check=True, timeout=10)
+                else:
+                    linux_shortcuts(force=True)
+                self.statusBar().showMessage('已修复千寻快捷方式', 5000)
+            except (OSError, subprocess.SubprocessError) as exc:
+                QMessageBox.warning(self, APP_NAME, '快捷方式修复失败：%s' % exc)
 
         def rebuild(self):
             if QMessageBox.question(self, APP_NAME, '重建索引将重新扫描全部磁盘，确定吗？') == QMessageBox.Yes:
@@ -4990,6 +5063,86 @@ def restart_after_upgrade(win, server):
         app.quit()
 
 
+def linux_shortcuts(force=False, app_dir=None, desktop=None):
+    """Repair product launchers, keeping a stable target for pinned desktop entries."""
+    from pathlib import Path
+    import shlex
+    import tempfile
+    app = Path(app_dir or os.path.dirname(os.path.abspath(__file__)))
+    entry = app.parent / 'qianxun.sh'
+    if not entry.is_file() or not (app / 'qianxun-256.png').is_file():
+        if force:
+            raise OSError('请从完整的千寻目录启动。')
+        return
+    home = Path(HOME)
+    data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    if not data.is_absolute():
+        data = home / '.local/share'
+    if desktop is None:
+        desktop = _QtCore.QStandardPaths.writableLocation(_QtCore.QStandardPaths.DesktopLocation)
+    desk = Path(desktop or HOME)
+    if not desk.is_absolute() or desk == home or (desk == home / 'Desktop' and not desk.exists() and (home / '桌面').is_dir()):
+        desk = home / ('桌面' if (home / '桌面').is_dir() else 'Desktop')
+    target = desk / '千寻.desktop'
+    legacy = desk / 'qianxun.desktop'
+    if legacy.is_file() and not target.exists() and b'StartupWMClass=qianxun' in legacy.read_bytes():
+        target = legacy
+    menu = data / 'applications/qianxun.desktop'
+    stable = data / 'qianxun-launcher'
+    shim = stable / 'qianxun.sh'
+    marker = stable / 'desktop-v2'
+    def read(path):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def publish(path, content, mode):
+        if read(path) == content and not path.is_symlink():
+            if path.stat().st_mode & 0o777 == mode:
+                return False
+            path.chmod(mode)
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False) as tmp:
+            temp = Path(tmp.name)
+            tmp.write(content)
+        try:
+            temp.chmod(mode)
+            os.replace(str(temp), str(path))
+        finally:
+            if temp.exists():
+                temp.unlink()
+        return True
+
+    def exec_arg(path):
+        escaped = re.sub(r'([\\"$`])', r'\\\1', str(path))
+        return '"' + escaped.replace('\\', '\\\\').replace('%', '%%') + '"'
+
+    publish(shim, ('#!/bin/sh\nexec /bin/sh ' + shlex.quote(str(entry)) + ' "$@"\n').encode(), 0o755)
+    icon = data / 'icons/hicolor/256x256/apps/qianxun.png'
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        png = app / ('qianxun-%d.png' % size)
+        if png.is_file():
+            dest = data / 'icons/hicolor' / ('%dx%d' % (size, size)) / 'apps/qianxun.png'
+            publish(dest, png.read_bytes(), 0o644)
+    fields = ('[Desktop Entry]\nType=Application\nName=千寻\nGenericName=文件秒搜\n'
+              'Exec=/bin/sh ' + exec_arg(shim) + '\nIcon=' + str(icon).replace('\\', '\\\\') +
+              '\nStartupWMClass=qianxun\nTerminal=false\nCategories=Utility;System;FileTools;\n').encode()
+    changed = publish(menu, fields, 0o755)
+    if (changed or force) and shutil.which('update-desktop-database'):
+        subprocess.Popen(['update-desktop-database', '-q', str(menu.parent)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if force or target.exists() or read(marker) != os.fsencode(str(desk)):
+        changed = publish(target, fields, 0o755)
+        if (changed or force) and shutil.which('gio'):
+            subprocess.Popen(['gio', 'set', str(target), 'metadata::trusted', 'true'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        publish(marker, os.fsencode(str(desk)), 0o600)
+    return str(target)
+
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ['--pack-incremental']:
@@ -5039,6 +5192,12 @@ def main():
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
     app.setDesktopFileName(APP_ID) if hasattr(app, 'setDesktopFileName') else None
+
+    if not IS_WIN:
+        try:
+            linux_shortcuts()
+        except OSError as exc:
+            log('desktop integration: %s' % exc)
 
     # 单实例：已在运行则唤出
     sock = QLocalSocket()
