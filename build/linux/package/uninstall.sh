@@ -88,10 +88,15 @@ uninstall_user() {
     done
     remove_path "$ICONS_DIR/scalable/apps/$APP_ID.svg"
     remove_path "$HOME/.local/bin/$APP_ID"
+    remove_path "${XDG_DATA_HOME:-$HOME/.local/share}/qianxun-launcher/qianxun.sh"
+    remove_path "${XDG_DATA_HOME:-$HOME/.local/share}/qianxun-launcher/desktop-v2"
     remove_path "$HOME/.config/autostart/$APP_ID.desktop"
 
     for _d in "$(find_desktop_dir "$HOME")" "$HOME/Desktop" "$HOME/$(printf '\346\241\214\351\235\242')"; do
         remove_path "$_d/$APP_ID.desktop"
+        if grep -q '^StartupWMClass=qianxun$' "$_d/千寻.desktop" 2>/dev/null; then
+            remove_path "$_d/千寻.desktop"
+        fi
     done
 
     if [ "$PURGE" = 1 ]; then

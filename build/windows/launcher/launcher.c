@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
+#include <versionhelpers.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <propsys.h>
@@ -142,11 +143,11 @@ static int save_link(const wchar_t *lnk, const wchar_t *exe, const wchar_t *work
 /* Create the desktop and start-menu shortcuts once per entry path. No admin, no HKLM.
  * A later launch from a moved copy rewrites them. Deleting the desktop shortcut
  * leaves the marker, so it stays deleted. */
-static void ensure_shortcuts(const wchar_t *exe, const wchar_t *work)
+static int ensure_shortcuts(const wchar_t *exe, const wchar_t *work, int force)
 {
     wchar_t root[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return;
+    if (n == 0 || n >= MAX_PATH) return 0;
     wchar_t marker[MAX_PATH * 2], saved[MAX_PATH * 2];
     _snwprintf(marker, MAX_PATH * 2, L"%ls\\QianXun\\entry-path.txt", root);
     marker[MAX_PATH * 2 - 1] = 0;
@@ -155,16 +156,16 @@ static void ensure_shortcuts(const wchar_t *exe, const wchar_t *work)
      * shortcuts that the user deliberately removed at this same entry path. */
     int same_entry = have && wcscmp(saved, exe) == 0;
     wchar_t desk[MAX_PATH];
-    if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk) != S_OK) return;
+    if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk) != S_OK) return 0;
     wchar_t lnk[MAX_PATH * 2];
     _snwprintf(lnk, MAX_PATH * 2, L"%ls\\\u5343\u5bfb.lnk", desk);
     lnk[MAX_PATH * 2 - 1] = 0;
 
     HRESULT hr = CoInitialize(NULL);
     int uninit = SUCCEEDED(hr);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return;
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return 0;
     int links_ok = 1;
-    if (!same_entry || exists_file(lnk)) links_ok &= save_link(lnk, exe, work);
+    if (force || !same_entry || exists_file(lnk)) links_ok &= save_link(lnk, exe, work);
     wchar_t programs[MAX_PATH];
     if (SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, programs) == S_OK) {
         wchar_t menu[MAX_PATH * 2];
@@ -174,6 +175,7 @@ static void ensure_shortcuts(const wchar_t *exe, const wchar_t *work)
     }
     if (links_ok) write_marker(marker, exe);
     if (uninit) CoUninitialize();
+    return links_ok;
 }
 
 /* Launch <base>\runtime\pythonw.exe -X utf8 "<base>\app\qianxun.py" <args> */
@@ -234,6 +236,10 @@ static int launch(const wchar_t *base, const wchar_t *self_path)
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cl, int sw)
 {
     (void)hi; (void)hp; (void)cl; (void)sw;
+    if (!IsWindows10OrGreater()) {
+        fail_box(L"此版本适用于 Windows 10／11。Windows 7 SP1 请下载千寻 Windows 7 原生版。");
+        return 1;
+    }
     wchar_t self[MAX_PATH * 2];
     DWORD len = GetModuleFileNameW(NULL, self, MAX_PATH * 2);
     if (len == 0 || len >= MAX_PATH * 2) { fail_box(L"无法定位程序自身路径。"); return 1; }
@@ -247,7 +253,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cl, int sw)
     wchar_t py[MAX_PATH * 2];
     _snwprintf(py, MAX_PATH * 2, L"%ls\\runtime\\pythonw.exe", base);
     py[MAX_PATH * 2 - 1] = 0;
-    if (exists_file(py)) ensure_shortcuts(self, base);
+    int repair = wcscmp(cl, L"--repair-shortcuts") == 0;
+    if (exists_file(py)) {
+        int ok = ensure_shortcuts(self, base, repair);
+        if (repair) return ok ? 0 : 1;
+    }
     return launch(base, self);
 }
 

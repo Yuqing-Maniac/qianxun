@@ -37,7 +37,7 @@ from itertools import islice
 
 APP_NAME = '千寻'
 APP_ID = 'qianxun'
-VERSION = '1.2.5'
+VERSION = '1.2.6'
 
 # 平台：同一份源码同时支持 Linux（银河麒麟等）与 Windows 10/11
 IS_WIN = os.name == 'nt'
@@ -1343,7 +1343,10 @@ class Engine(threading.Thread):
         idx.ensure_lnames()
         n = len(idx.names)
         ln, kind = idx.lnames, idx.kind
-        live = array('I', (i for i in range(n) if kind[i] != KIND_DEAD))
+        previous = idx.name_order
+        # Existing live names are immutable. Only appended names need sorting.
+        start = previous[1] if previous else 0
+        live = array('I', (i for i in range(start, n) if kind[i] != KIND_DEAD))
         key = ln.__getitem__
         chunks = []
         CH = 40000
@@ -1351,10 +1354,13 @@ class Engine(threading.Thread):
             c = sorted(live[s:s + CH], key=key)
             chunks.append(array('I', c))
             time.sleep(0)
+        if previous:
+            retained = array('I', (i for i in previous[0] if kind[i] != KIND_DEAD))
+            chunks.insert(0, retained)
         if len(chunks) > 1:
             order = array('I', heapq.merge(*chunks, key=key))
         else:
-            order = chunks[0] if chunks else []
+            order = chunks[0] if chunks else array('I')
         idx.name_order = (order, n)
         self.order_version = idx.struct_version
 
@@ -2376,15 +2382,16 @@ class Searcher(object):
                 res = self._filter(alts[0], res)
             else:
                 base = res
-                hit = set()
+                hit = bytearray(len(idx.kind))
                 for a in alts:
-                    hit.update(self._filter(a, base))
+                    for i in self._filter(a, base):
+                        hit[i] = 1
                 if base is None:
                     base = self._all()
                 if neg:
-                    res = [i for i in base if i not in hit]
+                    res = [i for i in base if not hit[i]]
                 else:
-                    res = [i for i in base if i in hit]
+                    res = [i for i in base if hit[i]]
             if not res:
                 res = []
                 break
@@ -2392,7 +2399,8 @@ class Searcher(object):
             res = self._all()
         elif res is cand:
             res = list(res)
-        self.prev = (q.text, opts, idx.version, extra_key, array('I', res))
+        self.prev = ((q.text, opts, idx.version, extra_key, array('I', res))
+                     if q.is_plain() else None)
         return res
 
     def _all(self):
@@ -2467,6 +2475,15 @@ class Searcher(object):
                 if cand is None:
                     return [i for i, n in enumerate(names) if t in n]
                 return [i for i in cand if t in names[i]]
+            if k == 'wild' and p.text == '*':
+                return self._all() if cand is None else list(cand)
+            if k == 'wild' and p.text.count('*') == 1 and not any(c in p.text for c in '?['):
+                prefix, suffix = p.text.split('*')
+                source = enumerate(names) if cand is None else ((i, names[i]) for i in cand)
+                if not prefix:
+                    return [i for i, n in source if n and n.endswith(suffix)]
+                if not suffix:
+                    return [i for i, n in source if n and n.startswith(prefix)]
             m = p.rx.match if k == 'wild' else p.rx.search
             if k == 'regex' and p.text:
                 # 全字匹配：先用子串快速预筛，再跑正则（百万条目从 ~400 ms 降到几十 ms）
@@ -2576,9 +2593,22 @@ class SearchTask(threading.Thread):
             with self.index.lock:
                 idx = self.index
                 self.searcher.case = self.query.case
-                rows = self.searcher.run(self.query, self.extra)
-                rows, unsorted = sort_search_results(idx, self.searcher, rows, self.col, self.desc)
-                self.result = (array('I', rows), idx.version, idx.struct_version, idx.gen,
+                # Published name orders are immutable. Share a complete order with the view.
+                order = idx.name_order
+                if (self.col == 0 and not self.query.groups and not self.query.error
+                        and order is not None and order[1] == len(idx.names)
+                        and len(order[0]) == idx.live):
+                    self.searcher.prev = None
+                    rows = order[0]
+                    if self.desc:
+                        rows = rows[::-1]
+                    unsorted = False
+                else:
+                    rows = self.searcher.run(self.query, self.extra)
+                    rows, unsorted = sort_search_results(idx, self.searcher, rows, self.col, self.desc)
+                if not isinstance(rows, array):
+                    rows = array('I', rows)
+                self.result = (rows, idx.version, idx.struct_version, idx.gen,
                                unsorted, (time.monotonic() - started) * 1000)
         except Exception:
             self.error = traceback.format_exc()
@@ -3500,6 +3530,12 @@ if HAVE_QT:
 
     def make_app_icon():
         icon = QIcon()
+        for size in (16, 24, 32, 48, 64, 128, 256):
+            path = os.path.join(os.path.dirname(__file__), 'qianxun-%d.png' % size)
+            if os.path.isfile(path):
+                icon.addFile(path)
+        if not icon.isNull():
+            return icon
         for s in (16, 24, 32, 48, 64, 128, 256):
             pm = QPixmap(s, s)
             pm.fill(Qt.transparent)
@@ -3623,7 +3659,7 @@ if HAVE_QT:
 
         def set_rows(self, rows, gen=None):
             self.beginResetModel()
-            self.rows = array('I', rows)
+            self.rows = rows if isinstance(rows, array) else array('I', rows)
             self.loaded_rows = min(len(self.rows), self.PAGE_SIZE)
             self.gen = self.index_.gen if gen is None else gen
             self.fresh = {}
@@ -4146,9 +4182,8 @@ if HAVE_QT:
             self._act(m, '选项…', self.open_options, 'Ctrl+P')
             self._act(m, '立即刷新索引', lambda: self.engine.post('refresh_all'), 'F5')
             self._act(m, '重建索引', self.rebuild)
-            if IS_WIN:
-                self._act(m, '创建桌面快捷方式', self.make_desktop_shortcut)
-            else:
+            self._act(m, '修复桌面快捷方式', self.make_desktop_shortcut)
+            if not IS_WIN:
                 self._act(m, '提升实时监控上限（需管理员密码）…', self.raise_limit)
             m.addSeparator()
             self._act(m, '打开日志目录', lambda: open_path(CACHE_DIR))
@@ -4660,21 +4695,17 @@ if HAVE_QT:
                 self.engine.post('rebuild', dict(self.cfg))
 
         def make_desktop_shortcut(self):
-            target, _cmd = launcher_command()
-            if not os.environ.get('QIANXUN_LAUNCHER'):
-                target = os.path.abspath(__file__)   # 直接用 Python 运行时：指向脚本本身
-            QStandardPaths = _QtCore.QStandardPaths
-            desk = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
-            lnk = os.path.join(desk, '%s.lnk' % APP_NAME)
             try:
-                if os.path.exists(lnk):
-                    os.remove(lnk)
-            except OSError:
-                pass
-            if _QtCore.QFile.link(target, lnk):
-                self.statusBar().showMessage('已在桌面创建快捷方式：%s' % lnk, 5000)
-            else:
-                QMessageBox.warning(self, APP_NAME, '创建快捷方式失败：%s' % lnk)
+                if IS_WIN:
+                    launcher = win_taskbar_identity()[3]
+                    if not launcher:
+                        raise OSError('请从千寻完整包的 QianXun.exe 启动。')
+                    subprocess.run([launcher[:-2], '--repair-shortcuts'], check=True, timeout=10)
+                else:
+                    linux_shortcuts(force=True)
+                self.statusBar().showMessage('已修复千寻快捷方式', 5000)
+            except (OSError, subprocess.SubprocessError) as exc:
+                QMessageBox.warning(self, APP_NAME, '快捷方式修复失败：%s' % exc)
 
         def rebuild(self):
             if QMessageBox.question(self, APP_NAME, '重建索引将重新扫描全部磁盘，确定吗？') == QMessageBox.Yes:
@@ -4990,6 +5021,85 @@ def restart_after_upgrade(win, server):
         app.quit()
 
 
+def linux_shortcuts(force=False, app_dir=None, desktop=None):
+    """Repair product launchers, keeping a stable target for pinned desktop entries."""
+    from pathlib import Path
+    import shlex
+    import tempfile
+    app = Path(app_dir or os.path.dirname(os.path.abspath(__file__)))
+    entry = app.parent / 'qianxun.sh'
+    if not entry.is_file() or not (app / 'qianxun-256.png').is_file():
+        if force:
+            raise OSError('请从完整的千寻目录启动。')
+        return
+    home = Path(HOME)
+    data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    if not data.is_absolute():
+        data = home / '.local/share'
+    if desktop is None:
+        desktop = _QtCore.QStandardPaths.writableLocation(_QtCore.QStandardPaths.DesktopLocation)
+    desk = Path(desktop or HOME)
+    if not desk.is_absolute() or desk == home or (desk == home / 'Desktop' and not desk.exists() and (home / '桌面').is_dir()):
+        desk = home / ('桌面' if (home / '桌面').is_dir() else 'Desktop')
+    target = desk / '千寻.desktop'
+    legacy = desk / 'qianxun.desktop'
+    if legacy.is_file() and not target.exists() and b'StartupWMClass=qianxun' in legacy.read_bytes():
+        target = legacy
+    menu = data / 'applications/qianxun.desktop'
+    stable = data / 'qianxun-launcher'
+    shim = stable / 'qianxun.sh'
+    marker = stable / 'desktop-v2'
+    def read(path):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def publish(path, content, mode):
+        if read(path) == content and not path.is_symlink():
+            if path.stat().st_mode & 0o777 == mode:
+                return False
+            path.chmod(mode)
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False) as tmp:
+            temp = Path(tmp.name)
+            tmp.write(content)
+        try:
+            temp.chmod(mode)
+            os.replace(str(temp), str(path))
+        finally:
+            if temp.exists():
+                temp.unlink()
+        return True
+
+    def exec_arg(path):
+        escaped = re.sub(r'([\\"$`])', r'\\\1', str(path))
+        return '"' + escaped.replace('\\', '\\\\').replace('%', '%%') + '"'
+
+    publish(shim, ('#!/bin/sh\nexec /bin/sh ' + shlex.quote(str(entry)) + ' "$@"\n').encode(), 0o755)
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        png = app / ('qianxun-%d.png' % size)
+        if png.is_file():
+            icon = data / 'icons/hicolor' / ('%dx%d' % (size, size)) / 'apps/qianxun.png'
+            publish(icon, png.read_bytes(), 0o644)
+    fields = ('[Desktop Entry]\nType=Application\nName=千寻\nGenericName=文件秒搜\n'
+              'Exec=/bin/sh ' + exec_arg(shim) + '\nIcon=' + str(icon).replace('\\', '\\\\') +
+              '\nStartupWMClass=qianxun\nTerminal=false\nCategories=Utility;System;FileTools;\n').encode()
+    changed = publish(menu, fields, 0o755)
+    if (changed or force) and shutil.which('update-desktop-database'):
+        subprocess.Popen(['update-desktop-database', '-q', str(menu.parent)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if force or target.exists() or read(marker) != os.fsencode(str(desk)):
+        changed = publish(target, fields, 0o755)
+        if (changed or force) and shutil.which('gio'):
+            subprocess.Popen(['gio', 'set', str(target), 'metadata::trusted', 'true'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        publish(marker, os.fsencode(str(desk)), 0o600)
+    return str(target)
+
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ['--pack-incremental']:
@@ -5039,6 +5149,12 @@ def main():
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
     app.setDesktopFileName(APP_ID) if hasattr(app, 'setDesktopFileName') else None
+
+    if not IS_WIN:
+        try:
+            linux_shortcuts()
+        except OSError as exc:
+            log('desktop integration: %s' % exc)
 
     # 单实例：已在运行则唤出
     sock = QLocalSocket()

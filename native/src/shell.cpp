@@ -309,8 +309,9 @@ void ensure_desktop_shortcut() {
         }
         CloseHandle(h);
     }
-    if (saved == exe) return;
-    if (!create_desktop_shortcut(lnk)) return;
+    const bool same = saved == exe;
+    if (same && GetFileAttributesW(lnk.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (!create_desktop_shortcut(lnk) || same) return;
     int bytes = WideCharToMultiByte(CP_UTF8, 0, exe.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (bytes <= 1) return;
     std::vector<char> utf(bytes);
@@ -348,7 +349,6 @@ bool create_desktop_shortcut(std::wstring& lnk) {
     IPersistFile* pf = nullptr;
     bool ok = false;
     if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
-        DeleteFileW(lnk.c_str());
         ok = SUCCEEDED(pf->Save(lnk.c_str(), TRUE));
         pf->Release();
     }
