@@ -591,7 +591,7 @@ class Index(object):
                 items.append((e.name, isd))
         return mt, items, info
 
-    def scan_tree(self, start_dirs, excluded, abort=None, progress=None):
+    def scan_tree(self, start_dirs, excluded, abort=None, progress=None, before_list=None):
         """广度优先扫描，返回新建的 dir id 列表。"""
         q = deque(start_dirs)
         new_dirs = []
@@ -609,6 +609,9 @@ class Index(object):
                 if progress is not None and count % 500 == 0:
                     progress()
                 continue
+            # A new subtree can change between enumeration and watch registration.
+            if before_list is not None:
+                before_list(did)
             try:
                 mt, items = self._list_dir(path)
             except OSError:
@@ -675,7 +678,7 @@ class Index(object):
             self.struct_version += 1
         return removed
 
-    def refresh_dir(self, did, excluded, force=()):
+    def refresh_dir(self, did, excluded, force=(), before_list=None):
         """重新列一个目录，与索引比对增删；返回 (新增目录, 删除目录)。
         force：须整体重建的子项名（被移入/移出或换了挂载的目录，同名不代表内容相同）。"""
         self.ensure_children()
@@ -732,7 +735,7 @@ class Index(object):
             self.dir_mtime[did] = mt
             self.version += 1
         if added:
-            added += self.scan_tree(added, excluded)
+            added += self.scan_tree(added, excluded, before_list=before_list)
         return added, removed
 
     def _refresh_stats(self, did, path, items, info, cur, excluded, added):
@@ -1164,10 +1167,11 @@ class Engine(threading.Thread):
         self.status['limit'] = lim
         return max(0, lim - 4096) if lim > 16384 else int(lim * 0.6)
 
-    def _watch(self, dids):
+    def _watch(self, dids, budget=None):
         if self.ino is None or self.watch_full:
             return
-        budget = self._budget()
+        if budget is None:
+            budget = self._budget()
         idx = self.index
         for d in dids:
             if len(self.dir_wd) >= budget:
@@ -1201,10 +1205,19 @@ class Engine(threading.Thread):
         self.status['watched'] = len(self.dir_wd)
 
     def _refresh(self, did):
-        added, removed = self.index.refresh_dir(did, self.excluded, self.moved.pop(did, ()))
+        budget = None
+
+        def watch_before_list(child):
+            nonlocal budget
+            if budget is None:
+                budget = self._budget()
+            self._watch((child,), budget)
+
+        callback = watch_before_list if not self.index.win_stats and self.ino is not None else None
+        added, removed = self.index.refresh_dir(did, self.excluded, self.moved.pop(did, ()), callback)
         if removed:
             self._unwatch(removed)
-        if added:
+        if added and callback is None:
             self._watch(added)
 
     def _catch_up(self, only_unwatched):

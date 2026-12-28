@@ -36,6 +36,32 @@ class DesktopAndSearch(unittest.TestCase):
                     self.assertEqual(rows, expected[::-1] if desc else expected)
             engine._compute_order()
 
+    @unittest.skipIf(os.name == 'nt', 'Requires inotify')
+    def test_watch_before_new_subtree_is_visible(self):
+        with tempfile.TemporaryDirectory() as temp:
+            index = q.Index()
+            root = index._new_dir(temp, -1)
+            engine = q.Engine(index, q.DEFAULT_CONFIG)
+            engine.ino = q.Inotify()
+            self.addCleanup(engine._close_watches)
+            nested = Path(temp) / 'd' / 'again'
+            nested.mkdir(parents=True)
+            original = index._list_dir
+
+            def list_and_change(path):
+                listing = original(path)
+                if Path(path) == nested:
+                    (nested / 'late.txt').touch()
+                return listing
+
+            with patch.object(index, '_list_dir', list_and_change):
+                engine._refresh(root)
+            dirty = set()
+            engine._handle_events(engine.ino.read(.5), dirty, {})
+            for did in dirty:
+                engine._refresh(did)
+            self.assertIn('late.txt', index.names)
+
     @unittest.skipIf(os.name == 'nt', 'GIO desktop launch requires Linux')
     def test_desktop(self):
         with tempfile.TemporaryDirectory() as temp:
