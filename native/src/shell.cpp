@@ -285,6 +285,8 @@ void drag_paths(HWND hw, const std::vector<std::wstring>& paths) {
 }
 
 // ---------------------------------------------------------------- shortcut / autostart
+static bool save_product_shortcut(const std::wstring& lnk);
+
 void ensure_desktop_shortcut() {
     // First launch, and a launch after the exe moved, writes the desktop shortcut.
     // A deleted shortcut stays deleted while this exe path is the one already recorded.
@@ -310,8 +312,16 @@ void ensure_desktop_shortcut() {
         CloseHandle(h);
     }
     const bool same = saved == exe;
-    if (same && GetFileAttributesW(lnk.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    if (!create_desktop_shortcut(lnk) || same) return;
+    wchar_t programs[MAX_PATH];
+    bool ok = true;
+    if (SHGetFolderPathW(nullptr, CSIDL_PROGRAMS, nullptr, 0, programs) == S_OK) {
+        const std::wstring menu = std::wstring(programs) + L"\\千寻.lnk";
+        if (!same || GetFileAttributesW(menu.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ok = save_product_shortcut(menu);
+    }
+    if (!same || GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES)
+        ok = save_product_shortcut(lnk) && ok;
+    if (!ok || same) return;
     int bytes = WideCharToMultiByte(CP_UTF8, 0, exe.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (bytes <= 1) return;
     std::vector<char> utf(bytes);
@@ -327,6 +337,10 @@ bool create_desktop_shortcut(std::wstring& lnk) {
     wchar_t desk[MAX_PATH];
     if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desk) != S_OK) return false;
     lnk = std::wstring(desk) + L"\\千寻.lnk";
+    return save_product_shortcut(lnk);
+}
+
+static bool save_product_shortcut(const std::wstring& lnk) {
     IShellLinkW* sl = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) return false;
     sl->SetPath(exe_path().c_str());

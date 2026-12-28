@@ -124,6 +124,10 @@ private:
     void retry_watches();
     void remove_root(uint32_t rd);
     void set_ready();
+    std::vector<uint32_t> cached_roots();
+    uint64_t summary_version_ = 0;
+    size_t live_dirs_ = 0;
+    std::vector<uint32_t> root_ids_;
     void compute_order();
     void save();
     void start_sweep(int scope, const std::vector<std::wstring>& prefs = {});

@@ -1355,9 +1355,27 @@ class Engine(threading.Thread):
             chunks.append(array('I', c))
             time.sleep(0)
         if previous:
-            retained = array('I', (i for i in previous[0] if kind[i] != KIND_DEAD))
+            retained = previous[0]
+            if len(retained) + len(live) != idx.live:
+                retained = array('I', (i for i in retained if kind[i] != KIND_DEAD))
             chunks.insert(0, retained)
-        if len(chunks) > 1:
+        if previous and 0 < len(live) <= 128:
+            # Copy contiguous runs in C for sparse updates. Equal names retain insertion order.
+            order = array('I')
+            pos = 0
+            for item in chunks[1]:
+                lo, hi = pos, len(retained)
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if ln[retained[mid]] <= ln[item]:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                order.extend(retained[pos:lo])
+                order.append(item)
+                pos = lo
+            order.extend(retained[pos:])
+        elif len(chunks) > 1:
             order = array('I', heapq.merge(*chunks, key=key))
         else:
             order = chunks[0] if chunks else array('I')
@@ -2595,14 +2613,23 @@ class SearchTask(threading.Thread):
                 self.searcher.case = self.query.case
                 # Published name orders are immutable. Share a complete order with the view.
                 order = idx.name_order
-                if (self.col == 0 and not self.query.groups and not self.query.error
-                        and order is not None and order[1] == len(idx.names)
+                empty = self.col == 0 and not self.query.groups and not self.query.error
+                if (empty and order is not None and order[1] == len(idx.names)
                         and len(order[0]) == idx.live):
                     self.searcher.prev = None
                     rows = order[0]
                     if self.desc:
                         rows = rows[::-1]
                     unsorted = False
+                elif empty and order is None and idx.live > 400000:
+                    self.searcher.prev = None
+                    if idx.live == len(idx.kind):
+                        rows = array('I', range(idx.live))
+                    else:
+                        rows = array('I', (i for i, k in enumerate(idx.kind) if k != KIND_DEAD))
+                    if self.desc:
+                        rows.reverse()
+                    unsorted = True
                 else:
                     rows = self.searcher.run(self.query, self.extra)
                     rows, unsorted = sort_search_results(idx, self.searcher, rows, self.col, self.desc)
@@ -4417,6 +4444,8 @@ if HAVE_QT:
                 # 索引整体被替换（重建/加载），旧结果行已作废，立即重搜
                 if not self.timer.isActive():
                     self.do_search(keep_view=False)
+            elif self.rows_unsorted and idx.name_order is not None and not self.timer.isActive():
+                self.do_search(keep_view=True)
             elif idx.version != self.last_version and idx.struct_version == self.last_struct \
                     and not self.stat_query:
                 # 只有大小/时间变化（如日志文件不断追加）：结果集合与顺序不变，重绘即可，不必反复重搜
@@ -5078,11 +5107,12 @@ def linux_shortcuts(force=False, app_dir=None, desktop=None):
         return '"' + escaped.replace('\\', '\\\\').replace('%', '%%') + '"'
 
     publish(shim, ('#!/bin/sh\nexec /bin/sh ' + shlex.quote(str(entry)) + ' "$@"\n').encode(), 0o755)
+    icon = data / 'icons/hicolor/256x256/apps/qianxun.png'
     for size in (16, 24, 32, 48, 64, 128, 256):
         png = app / ('qianxun-%d.png' % size)
         if png.is_file():
-            icon = data / 'icons/hicolor' / ('%dx%d' % (size, size)) / 'apps/qianxun.png'
-            publish(icon, png.read_bytes(), 0o644)
+            dest = data / 'icons/hicolor' / ('%dx%d' % (size, size)) / 'apps/qianxun.png'
+            publish(dest, png.read_bytes(), 0o644)
     fields = ('[Desktop Entry]\nType=Application\nName=千寻\nGenericName=文件秒搜\n'
               'Exec=/bin/sh ' + exec_arg(shim) + '\nIcon=' + str(icon).replace('\\', '\\\\') +
               '\nStartupWMClass=qianxun\nTerminal=false\nCategories=Utility;System;FileTools;\n').encode()
